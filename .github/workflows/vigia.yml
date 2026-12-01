@@ -7,7 +7,7 @@ name: vigia
 on:
   schedule:
     # A cada 10 minutos, fora do minuto 0, quando o GitHub mais atrasa os agendamentos.
-    - cron: "4-59/10 * * * *"
+    - cron: "4,14,24,34,44,54 * * * *"
   workflow_dispatch:
     inputs:
       endereco:
