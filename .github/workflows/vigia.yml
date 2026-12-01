@@ -1,0 +1,83 @@
+# Confere a cada 10 minutos se o site está no ar e avisa por uma issue.
+# Fora do ar: abre a issue "fora do ar" (o GitHub manda e-mail e notificação no app)
+# e marca a execução como falha; enquanto continuar fora, comenta de hora em hora.
+# De volta: fecha a issue com a hora em que voltou.
+name: vigia
+
+on:
+  schedule:
+    # A cada 10 minutos, fora do minuto 0, quando o GitHub mais atrasa os agendamentos.
+    - cron: "4-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      endereco:
+        description: "Endereço a conferir (só para testar o aviso; deixe o padrão)"
+        required: false
+        default: "https://nossoevento.online/api/saude"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: vigia
+  cancel-in-progress: false
+
+jobs:
+  conferir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ENDERECO: ${{ inputs.endereco || 'https://nossoevento.online/api/saude' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ROTULO: fora-do-ar
+    steps:
+      - name: Confere o site (3 tentativas, 30 s entre elas)
+        id: site
+        run: |
+          no_ar=0
+          for tentativa in 1 2 3; do
+            rm -f resposta.json
+            codigo=$(curl -sS -o resposta.json -w '%{http_code}' --max-time 20 \
+              -H 'Cache-Control: no-cache' -A 'vigia-github-actions' "$ENDERECO") || true
+            codigo=${codigo:-000}
+            if [ "$codigo" = "200" ] && grep -q '"ok":true' resposta.json 2>/dev/null; then
+              no_ar=1
+              break
+            fi
+            echo "Tentativa $tentativa: HTTP $codigo"
+            if [ "$tentativa" -lt 3 ]; then sleep 30; fi
+          done
+          echo "no_ar=$no_ar" >> "$GITHUB_OUTPUT"
+          echo "codigo=$codigo" >> "$GITHUB_OUTPUT"
+
+      - name: Abre, lembra ou fecha o aviso
+        env:
+          NO_AR: ${{ steps.site.outputs.no_ar }}
+          CODIGO: ${{ steps.site.outputs.codigo }}
+        run: |
+          agora=$(TZ=America/Sao_Paulo date '+%d/%m às %H:%M')
+          aberta=$(gh issue list --label "$ROTULO" --state open --json number --jq '.[0].number // empty')
+          if [ "$NO_AR" = "1" ]; then
+            if [ -n "$aberta" ]; then
+              gh issue close "$aberta" --comment "✅ Voltou ao ar em $agora (horário de Brasília)."
+            fi
+            echo "No ar."
+            exit 0
+          fi
+          if [ -z "$aberta" ]; then
+            gh issue create --label "$ROTULO" \
+              --title "🔴 nossoevento.online fora do ar" \
+              --body "O site não respondeu em 3 tentativas seguidas ($agora, horário de Brasília; última resposta: HTTP $CODIGO). Endereço conferido: $ENDERECO
+
+          O que fazer: siga a seção \"Quando algo dá errado\" do guia de operação no repositório do projeto. Esta issue fecha sozinha quando o site voltar."
+            echo "::error::Site fora do ar (HTTP $CODIGO). Aviso aberto."
+            exit 1
+          fi
+          # Já avisado: lembra de hora em hora (não a cada 10 minutos).
+          ultima=$(gh issue view "$aberta" --json updatedAt --jq '.updatedAt')
+          if [ $(( $(date +%s) - $(date -d "$ultima" +%s) )) -ge 3300 ]; then
+            gh issue comment "$aberta" --body "🔴 Continua fora do ar ($agora, horário de Brasília; HTTP $CODIGO)."
+          fi
+          echo "Continua fora do ar (HTTP $CODIGO); aviso #$aberta já aberto."
